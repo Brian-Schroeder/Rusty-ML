@@ -156,11 +156,11 @@ impl Rules {
         let n = self.len();
         while let Some(cell) = stack.pop() {
             let (x, y) = (cell % w, cell / w);
-            for d in 0..4 {
+            for (d, allowed) in self.allowed.iter().enumerate() {
                 let Some(nb) = Self::neighbor(x, y, d, w, h, periodic) else { continue };
                 let mut possible = BitSet::empty(n);
                 for t in wave[cell].iter() {
-                    possible.union_with(&self.allowed[d][t]);
+                    possible.union_with(&allowed[t]);
                 }
                 if wave[nb].intersect_with(&possible) {
                     if wave[nb].count() == 0 {
