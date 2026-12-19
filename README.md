@@ -3,8 +3,11 @@
 A small, dependency-free machine learning library in Rust, built for
 procedural generation in games.
 
-Everything is seeded and deterministic: the same seed gives the same names,
-maps and worlds on every machine, so a whole world can be stored as one number.
+Everything is seeded and deterministic: with the same build on the same
+platform, the same seed always gives the same names, maps and worlds, so a whole
+world can be stored as one number. The random integers are identical on every
+platform. Floating-point results, such as normal samples and trained weights, can
+differ in the last digits between platforms.
 
 ## What's inside
 

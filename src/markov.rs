@@ -149,8 +149,8 @@ impl<T: Clone + Eq + Hash> MarkovChain<T> {
     /// Notes:
     /// - A sequence that reaches max_len is cut off there, so it may not end the way the
     ///   training sequences do.
-    /// - Keep the temperature at 0.1 or above. Near 0 the weight of a common step can
-    ///   overflow, and then it is never picked.
+    /// - A temperature below 0.001 is treated as 0.001, which nearly always picks the
+    ///   most common step. Steps that are equally common stay equally likely.
     ///
     /// Side Effects:
     /// - Advances `rng`.
@@ -162,6 +162,7 @@ impl<T: Clone + Eq + Hash> MarkovChain<T> {
         let mut out = Vec::new();
         while out.len() < max_len {
             let Some(options) = self.table.get(&context) else { break };
+            let most = options.iter().map(|(_, c)| *c).max().unwrap_or(1) as f32;
             let weights: Vec<f32> = options
                 .iter()
                 .map(|(_, c)| {
@@ -169,8 +170,9 @@ impl<T: Clone + Eq + Hash> MarkovChain<T> {
                     if (temperature - 1.0).abs() < 1e-6 {
                         c
                     } else {
-                        // Same effect as dividing the log of the count by the temperature.
-                        c.powf(1.0 / temperature.max(1e-3))
+                        // The same odds as c^(1 / temperature), but compared with the most
+                        // common step, so the largest weight is 1 and nothing overflows.
+                        ((c.ln() - most.ln()) / temperature.max(1e-3)).exp()
                     }
                 })
                 .collect();
@@ -445,6 +447,22 @@ mod tests {
         let seq = chain.generate(&mut rng, 20, 1.0);
         assert_eq!(seq.first(), Some(&Room::Start));
         assert_eq!(seq.last(), Some(&Room::Boss));
+    }
+
+    #[test]
+    fn low_temperature_picks_the_most_common() {
+        let mut chain = MarkovChain::new(1);
+        for _ in 0..99 {
+            chain.train(&['a']);
+        }
+        chain.train(&['b']);
+        let mut rng = Rng::new(1);
+        // 99 to the power 1 / temperature doesn't fit in an f32 at any of these
+        for temperature in [0.05, 0.01, 0.0] {
+            for _ in 0..100 {
+                assert_eq!(chain.generate(&mut rng, 5, temperature), vec!['a'], "temperature {temperature}");
+            }
+        }
     }
 
     #[test]

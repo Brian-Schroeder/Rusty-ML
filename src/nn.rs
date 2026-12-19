@@ -813,14 +813,10 @@ impl Mlp {
     /// Returns:
     /// - The network, ready to use.
     ///
-    /// Preconditions:
-    /// - The text comes from a source you trust. An absurdly large layer count or size
-    ///   in a damaged file can panic instead of returning an error.
-    ///
     /// Error Conditions:
     /// - Returns [`ParseModelError`] if the header, a size, an activation or a number
-    ///   can't be read, if a line has the wrong number of values, or if the sizes of
-    ///   two layers don't fit together.
+    ///   can't be read, if a line has the wrong number of values, if a layer is too
+    ///   large, or if the sizes of two layers don't fit together.
     ///
     /// Side Effects:
     /// - None.
@@ -847,7 +843,8 @@ impl Mlp {
             }
             Ok(v)
         };
-        let mut layers = Vec::with_capacity(count);
+        // count may be wrong in a damaged file, so don't reserve memory for it.
+        let mut layers = Vec::new();
         for i in 0..count {
             let header = lines.next().ok_or_else(|| err("missing layer header"))?;
             let parts: Vec<&str> = header.split_whitespace().collect();
@@ -863,7 +860,8 @@ impl Mlp {
                     return Err(err(&format!("layer {i} input size does not match previous layer")));
                 }
             }
-            let w = parse_floats(lines.next(), inputs * outputs, "weights")?;
+            let size = inputs.checked_mul(outputs).ok_or_else(|| err(&format!("layer {i} is too large")))?;
+            let w = parse_floats(lines.next(), size, "weights")?;
             let b = parse_floats(lines.next(), outputs, "bias")?;
             layers.push(Dense::from_parts(Matrix::from_vec(inputs, outputs, w), b, act));
         }
@@ -999,6 +997,26 @@ mod tests {
     fn from_text_rejects_garbage() {
         assert!(Mlp::from_text("hello").is_err());
         assert!(Mlp::from_text("rusty-ml-mlp 1\n1\n2 1 relu\n1 2 3\n0\n").is_err());
+    }
+
+    #[test]
+    fn from_text_rejects_huge_sizes() {
+        // more layers than could ever fit in memory
+        assert!(Mlp::from_text("rusty-ml-mlp 1\n999999999999999999\n").is_err());
+        // inputs * outputs is too large for a usize, and would wrap around to 0
+        let half = 1usize << (usize::BITS / 2);
+        let text = format!("rusty-ml-mlp 1\n1\n{half} {half} relu\n\n0\n");
+        assert_eq!(Mlp::from_text(&text).unwrap_err().0, "layer 0 is too large");
+    }
+
+    #[test]
+    fn low_temperature_sampling_is_stable() {
+        let mut rng = Rng::new(6);
+        for temperature in [0.05, 0.001, 0.00001] {
+            for _ in 0..100 {
+                assert_eq!(sample_with_temperature(&[0.01, 0.99, 0.0], temperature, &mut rng), 1);
+            }
+        }
     }
 
     #[test]
