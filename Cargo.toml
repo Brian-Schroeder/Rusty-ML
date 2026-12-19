@@ -1,0 +1,17 @@
+[package]
+name = "rusty-ml"
+version = "0.1.0"
+edition = "2021"
+description = "A small, dependency-free machine learning library aimed at procedural generation in games."
+readme = "README.md"
+repository = "https://github.com/Brian-Schroeder/Rusty-ML"
+keywords = ["machine-learning", "procedural", "gamedev", "neural-network", "wfc"]
+categories = ["game-development", "science", "algorithms"]
+
+[lib]
+name = "rusty_ml"
+
+[dependencies]
+
+[profile.release]
+debug = false
