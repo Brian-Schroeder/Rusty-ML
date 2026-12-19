@@ -7,37 +7,56 @@
 use crate::rng::Rng;
 
 /// 2D and 3D Perlin noise with a seeded permutation table.
+///
+/// Noise is smooth and random-looking: nearby points get similar values, and the
+/// same point always gets the same value.
+///
+/// Rep invariant:
+/// - `perm` holds the numbers 0 to 255 in shuffled order, twice in a row
 #[derive(Clone, Debug)]
 pub struct Perlin {
+    /// The second copy saves wrapping the index when two lookups are added together.
     perm: [u8; 512],
 }
 
 /// Settings for fractal Brownian motion (layered noise).
+///
+/// Each layer (octave) is normally finer and weaker than the one before it. The
+/// first layers give the overall shape and the later ones add detail.
+///
+/// Rep invariant:
+/// - `gain > 0`, so that the layers don't cancel out. This is not checked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fbm {
+    /// Number of layers. 0 is treated as 1.
     pub octaves: u32,
-    /// Base frequency (1 / feature size).
+    /// Frequency of the first layer (1 / feature size).
     pub frequency: f32,
-    /// Frequency multiplier per octave.
+    /// Frequency multiplier per octave. 2 doubles the detail each time.
     pub lacunarity: f32,
-    /// Amplitude multiplier per octave.
+    /// Amplitude multiplier per octave. Higher values give rougher noise.
     pub gain: f32,
 }
 
 impl Default for Fbm {
+    // Features about 50 units wide, with each octave twice as fine and half as strong.
     fn default() -> Self {
         Fbm { octaves: 5, frequency: 0.02, lacunarity: 2.0, gain: 0.5 }
     }
 }
 
+/// Perlin's smoothing curve, 6t^5 - 15t^4 + 10t^3. Its slope is 0 at both ends, so
+/// no creases show up along the cell edges.
 fn fade(t: f32) -> f32 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
+/// Linear interpolation: a when t is 0, b when t is 1.
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + t * (b - a)
 }
 
+/// Dot product of (x, y) with one of 8 directions, picked by the hash.
 fn grad2(hash: u8, x: f32, y: f32) -> f32 {
     match hash & 7 {
         0 => x + y,
@@ -51,6 +70,9 @@ fn grad2(hash: u8, x: f32, y: f32) -> f32 {
     }
 }
 
+/// Dot product of (x, y, z) with one of the 12 edge directions of a cube, picked by
+/// the hash. This is the bit trick from Perlin's reference code: 16 cases are cheaper
+/// to pick than 12, so 4 of the directions are used twice.
 fn grad3(hash: u8, x: f32, y: f32, z: f32) -> f32 {
     let h = hash & 15;
     let u = if h < 8 { x } else { y };
@@ -65,6 +87,19 @@ fn grad3(hash: u8, x: f32, y: f32, z: f32) -> f32 {
 }
 
 impl Perlin {
+    /// Create a noise field from a seed.
+    ///
+    /// Parameters:
+    /// - seed: any number. Different seeds give different fields.
+    ///
+    /// Returns:
+    /// - The noise generator. The same seed always gives the same one.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn new(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
         let mut p: Vec<u8> = (0..=255).collect();
@@ -76,39 +111,94 @@ impl Perlin {
         Perlin { perm }
     }
 
+    /// Look up the permutation table, wrapping the index to stay inside it.
     #[inline]
     fn p(&self, i: i32) -> u8 {
         self.perm[(i & 511) as usize]
     }
 
-    /// 2D noise, roughly in `[-1, 1]`.
+    // ##################################
+    // Single-Layer Noise
+    // ##################################
+
+    /// Compute 2D Perlin noise at a point.
+    ///
+    /// Parameters:
+    /// - x: horizontal position.
+    /// - y: vertical position.
+    ///
+    /// Returns:
+    /// - The noise value, from -1 to 1.
+    ///
+    /// Notes:
+    /// - The value is always 0 where x and y are both whole numbers. Multiply tile
+    ///   coordinates by a fraction such as 0.05 first, or use [`Perlin::fbm`].
+    /// - The pattern repeats every 256 units in each direction.
+    ///
+    /// Preconditions:
+    /// - x and y are finite.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn noise2(&self, x: f32, y: f32) -> f32 {
+        // Split the position into a grid cell and an offset inside it.
         let (xf, yf) = (x.floor(), y.floor());
         let (xi, yi) = ((xf as i32) & 255, (yf as i32) & 255);
         let (x, y) = (x - xf, y - yf);
         let (u, v) = (fade(x), fade(y));
+        // Hash the 4 corners of the cell. The first letter is the corner's x and the
+        // second is its y: a is the lower side and b is the upper side.
         let aa = self.p(self.p(xi) as i32 + yi);
         let ab = self.p(self.p(xi) as i32 + yi + 1);
         let ba = self.p(self.p(xi + 1) as i32 + yi);
         let bb = self.p(self.p(xi + 1) as i32 + yi + 1);
+        // Blend the corners along x, then along y.
         let x1 = lerp(grad2(aa, x, y), grad2(ba, x - 1.0, y), u);
         let x2 = lerp(grad2(ab, x, y - 1.0), grad2(bb, x - 1.0, y - 1.0), u);
         // Scale so the output fills [-1, 1] more evenly.
         (lerp(x1, x2, v) * 0.75).clamp(-1.0, 1.0)
     }
 
-    /// 3D noise, roughly in `[-1, 1]`. Use z as time to animate a 2D field.
+    /// Compute 3D Perlin noise at a point. Use z as time to animate a 2D field.
+    ///
+    /// Parameters:
+    /// - x: horizontal position.
+    /// - y: vertical position.
+    /// - z: depth, or time.
+    ///
+    /// Returns:
+    /// - The noise value, from -1 to 1.
+    ///
+    /// Notes:
+    /// - The value is always 0 where x, y and z are all whole numbers.
+    /// - The pattern repeats every 256 units in each direction.
+    /// - `noise3(x, y, 0.0)` is a different field from `noise2(x, y)`.
+    ///
+    /// Preconditions:
+    /// - x, y and z are finite.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn noise3(&self, x: f32, y: f32, z: f32) -> f32 {
+        // Split the position into a grid cell and an offset inside it.
         let (xf, yf, zf) = (x.floor(), y.floor(), z.floor());
         let (xi, yi, zi) = ((xf as i32) & 255, (yf as i32) & 255, (zf as i32) & 255);
         let (x, y, z) = (x - xf, y - yf, z - zf);
         let (u, v, w) = (fade(x), fade(y), fade(z));
+        // Hash the corners of the cell, one axis at a time.
         let a = self.p(xi) as i32 + yi;
         let aa = self.p(a) as i32 + zi;
         let ab = self.p(a + 1) as i32 + zi;
         let b = self.p(xi + 1) as i32 + yi;
         let ba = self.p(b) as i32 + zi;
         let bb = self.p(b + 1) as i32 + zi;
+        // Blend the 8 corners along x, then along y, then along z.
         let r = lerp(
             lerp(
                 lerp(grad3(self.p(aa), x, y, z), grad3(self.p(ba), x - 1.0, y, z), u),
@@ -125,7 +215,32 @@ impl Perlin {
         r.clamp(-1.0, 1.0)
     }
 
-    /// Layered 2D noise, normalised to roughly `[-1, 1]`.
+    // ##################################
+    // Layered Noise
+    // ##################################
+
+    /// Compute layered 2D noise (fractal Brownian motion) at a point.
+    ///
+    /// Adds up several octaves of [`Perlin::noise2`], which looks much more like real
+    /// terrain than a single layer.
+    ///
+    /// Parameters:
+    /// - x: horizontal position, e.g. a tile's column.
+    /// - y: vertical position, e.g. a tile's row.
+    /// - cfg: number of layers and how they change. See [`Fbm`].
+    ///
+    /// Returns:
+    /// - The noise value, from -1 to 1. Most values are near 0.
+    ///
+    /// Preconditions:
+    /// - x and y are finite.
+    /// - `cfg.gain > 0`.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(octaves).
     pub fn fbm(&self, x: f32, y: f32, cfg: &Fbm) -> f32 {
         let (mut sum, mut amp, mut freq, mut norm) = (0.0, 1.0, cfg.frequency, 0.0);
         for _ in 0..cfg.octaves.max(1) {
@@ -134,10 +249,30 @@ impl Perlin {
             amp *= cfg.gain;
             freq *= cfg.lacunarity;
         }
+        // Dividing by the total amplitude keeps the result in the same range however
+        // many octaves there are.
         sum / norm
     }
 
-    /// Layered 2D noise remapped to `[0, 1]`.
+    /// Compute layered 2D noise as a number from 0 to 1. Handy for heights.
+    ///
+    /// Parameters:
+    /// - x: horizontal position.
+    /// - y: vertical position.
+    /// - cfg: number of layers and how they change. See [`Fbm`].
+    ///
+    /// Returns:
+    /// - The noise value, from 0 to 1. Most values are near 0.5.
+    ///
+    /// Preconditions:
+    /// - x and y are finite.
+    /// - `cfg.gain > 0`.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(octaves).
     pub fn fbm01(&self, x: f32, y: f32, cfg: &Fbm) -> f32 {
         (self.fbm(x, y, cfg) * 0.5 + 0.5).clamp(0.0, 1.0)
     }

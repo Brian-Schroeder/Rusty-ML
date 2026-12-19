@@ -25,28 +25,46 @@
 //! assert_eq!(map.len(), 10);
 //! assert_eq!(map[0].len(), 20);
 //! ```
+//!
+//! How it works: every cell starts out able to be anything. The solver picks the cell
+//! with the fewest choices left, settles it at random, and removes whatever no longer
+//! fits from the cells around it. It repeats this until every cell is settled. If a
+//! cell runs out of choices, it starts again.
 
 use crate::rng::Rng;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 
-/// Up, right, down, left as (dx, dy) with y growing downwards.
+// ##################################
+// Directions and Sets
+// ##################################
+
+/// Up, right, down, left as (dx, dy), with y growing downwards. The learned rules are
+/// indexed in this order.
 const DIRS: [(i64, i64); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
+/// Index of the opposite direction, e.g. right for left.
 fn opposite(d: usize) -> usize {
     (d + 2) % 4
 }
 
+/// A set of small numbers, one bit each. The solver spends nearly all its time
+/// combining sets, and this handles 64 entries at once.
+///
+/// Rep invariant:
+/// - bits past the size given to `empty` or `full` are 0
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BitSet {
     words: Vec<u64>,
 }
 
 impl BitSet {
+    /// A set with room for the numbers 0 to n - 1, holding none of them.
     fn empty(n: usize) -> Self {
         BitSet { words: vec![0; n.div_ceil(64)] }
     }
+    /// A set holding every number from 0 to n - 1.
     fn full(n: usize) -> Self {
         let mut b = Self::empty(n);
         for i in 0..n {
@@ -54,21 +72,26 @@ impl BitSet {
         }
         b
     }
+    /// Add i to the set.
     fn insert(&mut self, i: usize) {
         self.words[i / 64] |= 1 << (i % 64);
     }
+    /// Whether i is in the set.
     fn contains(&self, i: usize) -> bool {
         self.words[i / 64] & (1 << (i % 64)) != 0
     }
+    /// Number of entries in the set.
     fn count(&self) -> u32 {
         self.words.iter().map(|w| w.count_ones()).sum()
     }
+    /// Add every entry of the other set.
     fn union_with(&mut self, other: &BitSet) {
         for (a, b) in self.words.iter_mut().zip(&other.words) {
             *a |= b;
         }
     }
-    /// Intersects in place; returns true if anything was removed.
+    /// Keep only the entries that are also in the other set. Returns `true` if anything
+    /// was removed.
     fn intersect_with(&mut self, other: &BitSet) -> bool {
         let mut changed = false;
         for (a, b) in self.words.iter_mut().zip(&other.words) {
@@ -78,6 +101,7 @@ impl BitSet {
         }
         changed
     }
+    /// Go through the entries from smallest to largest.
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.words
             .iter()
@@ -86,12 +110,18 @@ impl BitSet {
     }
 }
 
-/// Why generation failed.
+// ##################################
+// Errors and Options
+// ##################################
+
+/// Why a map could not be generated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WfcError {
-    /// Every attempt ran into a cell with no legal tile.
+    /// Every attempt ran into a cell with no legal tile. Try more attempts, fewer fixed
+    /// cells or a more varied sample. An empty sample always gives this error.
     Contradiction { attempts: usize },
-    /// A fixed cell used a tile the model has never seen.
+    /// A fixed cell used a tile that the model can't put there: the tile is not in the
+    /// sample or, in the overlapping model, never at that place in a pattern.
     UnknownTile { x: usize, y: usize },
     /// A fixed cell lies outside the requested map.
     OutOfBounds { x: usize, y: usize },
@@ -110,13 +140,15 @@ impl fmt::Display for WfcError {
 impl std::error::Error for WfcError {}
 
 /// Options for [`WfcModel::generate_with`] and [`OverlappingModel::generate_with`].
+///
+/// The default is no fixed cells, no wrapping and 20 attempts.
 #[derive(Clone, Debug)]
 pub struct WfcOptions<T> {
     /// Cells forced to a tile before generation: `(x, y, tile)`.
     pub fixed: Vec<(usize, usize, T)>,
-    /// Wrap the output at its edges (for tileable textures and looping maps).
+    /// Make the edges of the map fit together (for tileable textures and looping maps).
     pub periodic: bool,
-    /// Restarts allowed after a contradiction.
+    /// How many times to try before giving up. 0 is treated as 1.
     pub attempts: usize,
 }
 
@@ -126,20 +158,33 @@ impl<T> Default for WfcOptions<T> {
     }
 }
 
-/// The solver shared by both models: per-state weights and, for each
-/// direction, which states may sit next to which.
+// ##################################
+// Solver
+// ##################################
+
+/// The solver shared by both models. It works with numbered states: a state is a tile
+/// in the tiled model and a pattern in the overlapping one.
+///
+/// Rep invariant:
+/// - `weights` and every `allowed[dir]` have one entry per state
+/// - the rules agree both ways: if b may be to the right of a, then a may be to the
+///   left of b
 #[derive(Clone, Debug)]
 struct Rules {
+    /// How often each state should be picked.
     weights: Vec<f32>,
-    /// allowed[dir][state] = states that may appear in direction `dir` from `state`.
+    /// `allowed[dir][state]` = states that may appear in direction `dir` from `state`.
     allowed: [Vec<BitSet>; 4],
 }
 
 impl Rules {
+    /// Number of states.
     fn len(&self) -> usize {
         self.weights.len()
     }
 
+    /// Index of the cell next to (x, y) in direction d, or `None` past the edge of a map
+    /// that doesn't wrap.
     fn neighbor(x: usize, y: usize, d: usize, w: usize, h: usize, periodic: bool) -> Option<usize> {
         let (dx, dy) = DIRS[d];
         let (mut nx, mut ny) = (x as i64 + dx, y as i64 + dy);
@@ -152,12 +197,17 @@ impl Rules {
         Some(ny as usize * w + nx as usize)
     }
 
+    /// Remove every state that no longer fits, starting from the cells on the stack.
+    ///
+    /// A cell that loses a state can make states of its own neighbors impossible, so it
+    /// goes on the stack too. Returns `false` if a cell has nothing left.
     fn propagate(&self, wave: &mut [BitSet], stack: &mut Vec<usize>, w: usize, h: usize, periodic: bool) -> bool {
         let n = self.len();
         while let Some(cell) = stack.pop() {
             let (x, y) = (cell % w, cell / w);
             for (d, allowed) in self.allowed.iter().enumerate() {
                 let Some(nb) = Self::neighbor(x, y, d, w, h, periodic) else { continue };
+                // Everything that fits next to at least one state this cell can still be.
                 let mut possible = BitSet::empty(n);
                 for t in wave[cell].iter() {
                     possible.union_with(&allowed[t]);
@@ -173,8 +223,11 @@ impl Rules {
         true
     }
 
-    /// Solves a `w x h` grid. `fixed` restricts cells to subsets of states.
-    /// Returns one state per cell, row-major, or `None` on contradiction.
+    /// Fill a (w x h) grid. fixed limits some cells to a set of states.
+    ///
+    /// Returns one state per cell in row-major order, or `None` if a cell ran out of
+    /// states. Scanning for the next cell takes O((w * h)^2 * states) over a whole map,
+    /// so large maps get slow quickly.
     fn solve(
         &self,
         w: usize,
@@ -187,6 +240,7 @@ impl Rules {
         if n == 0 {
             return None;
         }
+        // wave holds the states that each cell can still be.
         let mut wave = vec![BitSet::full(n); w * h];
         let mut stack = Vec::new();
         for (cell, set) in fixed {
@@ -202,7 +256,8 @@ impl Rules {
         }
 
         loop {
-            // Pick the undecided cell with the lowest entropy (noise breaks ties).
+            // Pick the undecided cell with the lowest entropy, the one closest to being
+            // settled. A little noise breaks ties.
             let mut best: Option<(usize, f64)> = None;
             for (cell, options) in wave.iter().enumerate() {
                 let count = options.count();
@@ -214,6 +269,7 @@ impl Rules {
                 }
                 let (mut sum, mut sum_log) = (0.0f64, 0.0f64);
                 for t in options.iter() {
+                    // The log of 0 is infinite, so a weight of 0 counts as a tiny one.
                     let wt = self.weights[t].max(1e-6) as f64;
                     sum += wt;
                     sum_log += wt * wt.ln();
@@ -225,6 +281,8 @@ impl Rules {
             }
             let Some((cell, _)) = best else { break };
 
+            // Settle the cell, with common states more likely. If only states of
+            // weight 0 are left, any of them will do.
             let options: Vec<usize> = wave[cell].iter().collect();
             let weights: Vec<f32> = options.iter().map(|&t| self.weights[t]).collect();
             let pick = match rng.weighted_index(&weights) {
@@ -243,7 +301,11 @@ impl Rules {
     }
 }
 
-/// Shared retry loop and fixed-cell checks for both models.
+/// Check the fixed cells, then try to solve the grid until an attempt works. Used by
+/// both models.
+///
+/// states_for_tile gives the states that can show a tile, and tile_of_state gives the
+/// tile that a state shows.
 fn generate_grid<T: Clone + Eq + Hash>(
     rules: &Rules,
     width: usize,
@@ -266,6 +328,8 @@ fn generate_grid<T: Clone + Eq + Hash>(
     }
     let attempts = opts.attempts.max(1);
     for _ in 0..attempts {
+        // A failed attempt draws an unpredictable number of values. Forking keeps
+        // the caller's generator from depending on that.
         let mut attempt_rng = rng.fork();
         if let Some(ids) = rules.solve(width, height, &fixed, opts.periodic, &mut attempt_rng) {
             return Ok(ids.chunks(width).map(|row| row.iter().map(|&i| tile_of_state(i)).collect()).collect());
@@ -274,7 +338,8 @@ fn generate_grid<T: Clone + Eq + Hash>(
     Err(WfcError::Contradiction { attempts })
 }
 
-/// Reads a sample cell, wrapping or rejecting out-of-range coordinates.
+/// Read a cell of the sample, or `None` outside it. With periodic, positions outside
+/// wrap around instead.
 fn sample_at<T>(sample: &[Vec<T>], x: i64, y: i64, periodic: bool) -> Option<&T> {
     let h = sample.len() as i64;
     if h == 0 {
@@ -296,10 +361,18 @@ fn sample_at<T>(sample: &[Vec<T>], x: i64, y: i64, periodic: bool) -> Option<&T>
     Some(&row[x as usize])
 }
 
+// ##################################
+// Tiled Model
+// ##################################
+
 /// The simple tiled model: rules are learned from which tiles touch in the sample.
 ///
-/// Fast and good for textures and terrain-like maps. For structure larger than
-/// one tile (rooms, roads, buildings) use [`OverlappingModel`].
+/// Fast and good for textures and terrain-like maps. For structure larger than one
+/// tile (rooms, roads, buildings) use [`OverlappingModel`].
+///
+/// Rep invariant:
+/// - `tiles` has no duplicates, and `index` maps each tile to its place in it
+/// - state i of the rules is tile i
 #[derive(Clone, Debug)]
 pub struct WfcModel<T: Clone + Eq + Hash> {
     tiles: Vec<T>,
@@ -308,9 +381,24 @@ pub struct WfcModel<T: Clone + Eq + Hash> {
 }
 
 impl<T: Clone + Eq + Hash> WfcModel<T> {
-    /// Learns rules from a sample given as rows. Rows may differ in length.
-    /// With `periodic_sample`, the sample's edges wrap around when learning.
+    /// Learn the rules from a sample map.
+    ///
+    /// Parameters:
+    /// - sample: the map as a list of rows. The rows may have different lengths.
+    /// - periodic_sample: whether the sample's edges wrap around. If not, a tile that is
+    ///   only on the sample's right edge can't have anything to its right, which makes
+    ///   contradictions more likely.
+    ///
+    /// Returns:
+    /// - The model. Tiles start with their count in the sample as their weight.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(cells in the sample + tiles^2).
     pub fn learn(sample: &[Vec<T>], periodic_sample: bool) -> Self {
+        // Number the tiles in the order they appear, and count each one.
         let mut tiles = Vec::new();
         let mut index = HashMap::new();
         let mut counts: Vec<f32> = Vec::new();
@@ -325,6 +413,7 @@ impl<T: Clone + Eq + Hash> WfcModel<T> {
             }
         }
         let n = tiles.len();
+        // Record every pair of tiles that touch, in both directions.
         let mut allowed: [Vec<BitSet>; 4] = std::array::from_fn(|_| vec![BitSet::empty(n); n]);
         for (y, row) in sample.iter().enumerate() {
             for (x, t) in row.iter().enumerate() {
@@ -341,13 +430,39 @@ impl<T: Clone + Eq + Hash> WfcModel<T> {
         WfcModel { tiles, index, rules: Rules { weights: counts, allowed } }
     }
 
-    /// The distinct tiles seen in the sample, in first-seen order.
+    /// Get the different tiles of the sample.
+    ///
+    /// Returns:
+    /// - The tiles, in the order they first appear.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn tiles(&self) -> &[T] {
         &self.tiles
     }
 
-    /// Overrides how often a tile is chosen (default: its count in the sample).
-    /// Returns false if the tile is unknown.
+    /// Change how often a tile is picked.
+    ///
+    /// Parameters:
+    /// - tile: the tile to change.
+    /// - weight: the new weight, compared with the weights of the other tiles. The
+    ///   default is the tile's count in the sample. Below 0 is treated as 0.
+    ///
+    /// Returns:
+    /// - `true` on success.
+    /// - `false` if the tile is not in the sample.
+    ///
+    /// Notes:
+    /// - A weight of 0 doesn't ban the tile. It is still used where nothing else fits.
+    ///
+    /// Side Effects:
+    /// - Changes the maps generated from now on.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn set_weight(&mut self, tile: &T, weight: f32) -> bool {
         match self.index.get(tile) {
             Some(&i) => {
@@ -358,7 +473,21 @@ impl<T: Clone + Eq + Hash> WfcModel<T> {
         }
     }
 
-    /// Whether `b` may appear directly to the right of `a` in generated maps.
+    /// Check whether one tile may be directly to the right of another.
+    ///
+    /// Parameters:
+    /// - a: the left tile.
+    /// - b: the right tile.
+    ///
+    /// Returns:
+    /// - `true` if b may be to the right of a. `false` if not, or if either tile is not in
+    ///   the sample.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn allows_right(&self, a: &T, b: &T) -> bool {
         match (self.index.get(a), self.index.get(b)) {
             (Some(&a), Some(&b)) => self.rules.allowed[1][a].contains(b),
@@ -366,7 +495,21 @@ impl<T: Clone + Eq + Hash> WfcModel<T> {
         }
     }
 
-    /// Whether `b` may appear directly below `a` in generated maps.
+    /// Check whether one tile may be directly below another.
+    ///
+    /// Parameters:
+    /// - a: the upper tile.
+    /// - b: the lower tile.
+    ///
+    /// Returns:
+    /// - `true` if b may be below a. `false` if not, or if either tile is not in the
+    ///   sample.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn allows_below(&self, a: &T, b: &T) -> bool {
         match (self.index.get(a), self.index.get(b)) {
             (Some(&a), Some(&b)) => self.rules.allowed[2][a].contains(b),
@@ -374,12 +517,53 @@ impl<T: Clone + Eq + Hash> WfcModel<T> {
         }
     }
 
-    /// Generates a `width x height` map (as rows) with default options.
+    /// Generate a map with the default options.
+    ///
+    /// Parameters:
+    /// - width: number of columns.
+    /// - height: number of rows.
+    /// - rng: random number generator.
+    ///
+    /// Returns:
+    /// - The map as a list of rows, read as `map[y][x]`.
+    ///
+    /// Error Conditions:
+    /// - Returns [`WfcError::Contradiction`] if every attempt failed.
+    ///
+    /// Side Effects:
+    /// - Advances `rng`.
+    ///
+    /// Complexity:
+    /// - Time: the same as [`WfcModel::generate_with`].
     pub fn generate(&self, width: usize, height: usize, rng: &mut Rng) -> Result<Vec<Vec<T>>, WfcError> {
         self.generate_with(width, height, &WfcOptions::default(), rng)
     }
 
-    /// Generates a map with fixed cells, wrapping, or a custom retry budget.
+    /// Generate a map with fixed cells, wrapping edges or a different number of attempts.
+    ///
+    /// Parameters:
+    /// - width: number of columns.
+    /// - height: number of rows.
+    /// - opts: see [`WfcOptions`].
+    /// - rng: random number generator.
+    ///
+    /// Returns:
+    /// - The map as a list of rows, read as `map[y][x]`.
+    ///
+    /// Postconditions:
+    /// - Every pair of tiles that touch in the map also touches that way in the sample.
+    /// - Every fixed cell has its tile.
+    ///
+    /// Error Conditions:
+    /// - Returns [`WfcError::OutOfBounds`] if a fixed cell is outside the map.
+    /// - Returns [`WfcError::UnknownTile`] if a fixed tile is not in the sample.
+    /// - Returns [`WfcError::Contradiction`] if every attempt failed.
+    ///
+    /// Side Effects:
+    /// - Advances `rng`.
+    ///
+    /// Complexity:
+    /// - Time: grows with (width * height)^2 * tiles for each attempt.
     pub fn generate_with(
         &self,
         width: usize,
@@ -406,14 +590,25 @@ impl<T: Clone + Eq + Hash> WfcModel<T> {
     }
 }
 
+// ##################################
+// Overlapping Model
+// ##################################
+
 /// The overlapping model: learns every `N x N` window of the sample and only
 /// produces maps where every `N x N` window also appears in the sample.
 ///
 /// This captures structure bigger than a single tile, such as rooms with
 /// walls, doors that sit inside walls, or roads that keep their width.
 /// `N = 3` is the usual choice; `N = 2` is looser and faster.
+///
+/// Rep invariant:
+/// - `n >= 1`
+/// - `tiles` and `patterns` have no duplicates, and `index` maps each tile to its
+///   place in `tiles`
+/// - state i of the rules is pattern i
 #[derive(Clone, Debug)]
 pub struct OverlappingModel<T: Clone + Eq + Hash> {
+    /// Width and height of a pattern.
     n: usize,
     tiles: Vec<T>,
     index: HashMap<T, usize>,
@@ -423,16 +618,41 @@ pub struct OverlappingModel<T: Clone + Eq + Hash> {
 }
 
 impl<T: Clone + Eq + Hash> OverlappingModel<T> {
-    /// Learns `n x n` patterns from a rectangular sample.
+    /// Learn the patterns of a sample map.
     ///
-    /// With `periodic_sample`, windows wrap around the sample's edges.
-    /// Panics if `n == 0` or the sample is not rectangular.
+    /// Parameters:
+    /// - sample: the map as a list of rows, all of the same length.
+    /// - n: width and height of the patterns. With 1, any tile can go next to any other.
+    /// - periodic_sample: whether the windows wrap around the sample's edges. This gives
+    ///   more windows to learn from and usually fewer contradictions.
+    ///
+    /// Returns:
+    /// - The model. Patterns start with their count in the sample as their weight.
+    ///
+    /// Notes:
+    /// - A sample smaller than n, without wrapping, has no patterns. Generating from it
+    ///   always fails with [`WfcError::Contradiction`].
+    ///
+    /// Preconditions:
+    /// - `n >= 1`.
+    /// - Every row of the sample has the same length.
+    ///
+    /// Error Conditions:
+    /// - Panics if n is 0.
+    /// - Panics if the rows have different lengths.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O((cells in the sample + patterns^2) * n^2).
     pub fn learn(sample: &[Vec<T>], n: usize, periodic_sample: bool) -> Self {
         assert!(n >= 1, "pattern size must be at least 1");
         let h = sample.len();
         let w = sample.first().map_or(0, |r| r.len());
         assert!(sample.iter().all(|r| r.len() == w), "OverlappingModel needs a rectangular sample");
 
+        // Number the tiles in the order they appear.
         let mut tiles = Vec::new();
         let mut index = HashMap::new();
         let grid: Vec<Vec<usize>> = sample
@@ -449,6 +669,7 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
             })
             .collect();
 
+        // Collect every window of the sample, and count each different one.
         let mut patterns: Vec<Vec<usize>> = Vec::new();
         let mut pattern_index: HashMap<Vec<usize>, usize> = HashMap::new();
         let mut weights: Vec<f32> = Vec::new();
@@ -471,7 +692,8 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
             }
         }
 
-        // Two patterns are compatible in a direction if they agree where they overlap.
+        // Two patterns fit together in a direction if they agree where they overlap
+        // when the second one is moved one step that way.
         let count = patterns.len();
         let agrees = |a: &[usize], b: &[usize], dx: i64, dy: i64| -> bool {
             let n = n as i64;
@@ -497,46 +719,129 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
         OverlappingModel { n, tiles, index, patterns, rules: Rules { weights, allowed } }
     }
 
-    /// Makes patterns containing `tile` more (`factor > 1`) or less (`factor < 1`)
-    /// likely, in proportion to how much of the pattern that tile covers.
+    /// Make a tile more or less common.
     ///
-    /// The main knob for "more open floor, fewer walls" without redrawing the
-    /// sample. Returns false if the tile is unknown.
+    /// The main knob for "more open floor, fewer walls" without redrawing the sample.
+    ///
+    /// Parameters:
+    /// - tile: the tile to change.
+    /// - factor: above 1 makes the tile more common and below 1 less common. Below 0 is
+    ///   treated as 0.
+    ///
+    /// Returns:
+    /// - `true` on success.
+    /// - `false` if the tile is not in the sample.
+    ///
+    /// Notes:
+    /// - Calling this again adds to the effect: 2 and then 3 is the same as 6.
+    /// - A factor of 0 doesn't ban the tile. It is still used where nothing else fits.
+    ///
+    /// Side Effects:
+    /// - Changes the maps generated from now on.
+    ///
+    /// Complexity:
+    /// - Time: O(patterns * n^2).
     pub fn bias_tile(&mut self, tile: &T, factor: f32) -> bool {
         let Some(&ti) = self.index.get(tile) else { return false };
         let factor = factor.max(0.0);
         let cells = (self.n * self.n) as f32;
         for (w, p) in self.rules.weights.iter_mut().zip(&self.patterns) {
+            // The more of a pattern the tile covers, the more its weight changes.
             let share = p.iter().filter(|&&t| t == ti).count() as f32 / cells;
             *w *= factor.powf(share);
         }
         true
     }
 
-    /// The pattern size `N`.
+    /// Get the pattern size.
+    ///
+    /// Returns:
+    /// - The width and height of a pattern, N.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn pattern_size(&self) -> usize {
         self.n
     }
 
-    /// Number of distinct `N x N` patterns learned.
+    /// Get the number of patterns.
+    ///
+    /// Returns:
+    /// - How many different `N x N` patterns were learned.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn pattern_count(&self) -> usize {
         self.patterns.len()
     }
 
-    /// The distinct tiles seen in the sample.
+    /// Get the different tiles of the sample.
+    ///
+    /// Returns:
+    /// - The tiles, in the order they first appear.
+    ///
+    /// Side Effects:
+    /// - None.
+    ///
+    /// Complexity:
+    /// - Time: O(1).
     pub fn tiles(&self) -> &[T] {
         &self.tiles
     }
 
-    /// Generates a `width x height` map with default options.
+    /// Generate a map with the default options.
+    ///
+    /// Parameters:
+    /// - width: number of columns.
+    /// - height: number of rows.
+    /// - rng: random number generator.
+    ///
+    /// Returns:
+    /// - The map as a list of rows, read as `map[y][x]`.
+    ///
+    /// Error Conditions:
+    /// - Returns [`WfcError::Contradiction`] if every attempt failed.
+    ///
+    /// Side Effects:
+    /// - Advances `rng`.
+    ///
+    /// Complexity:
+    /// - Time: the same as [`OverlappingModel::generate_with`].
     pub fn generate(&self, width: usize, height: usize, rng: &mut Rng) -> Result<Vec<Vec<T>>, WfcError> {
         self.generate_with(width, height, &WfcOptions::default(), rng)
     }
 
-    /// Generates a map with fixed cells, wrapping, or a custom retry budget.
+    /// Generate a map with fixed cells, wrapping edges or a different number of attempts.
     ///
-    /// Without `periodic`, the result is cut from a slightly larger solved grid
-    /// so that every window in it, including along the edges, comes from the sample.
+    /// Parameters:
+    /// - width: number of columns.
+    /// - height: number of rows.
+    /// - opts: see [`WfcOptions`].
+    /// - rng: random number generator.
+    ///
+    /// Returns:
+    /// - The map as a list of rows, read as `map[y][x]`.
+    ///
+    /// Postconditions:
+    /// - Every `N x N` window of the map appears in the sample.
+    /// - Every fixed cell has its tile.
+    ///
+    /// Error Conditions:
+    /// - Returns [`WfcError::OutOfBounds`] if a fixed cell is outside the map.
+    /// - Returns [`WfcError::UnknownTile`] if no pattern can put a fixed tile in its cell.
+    /// - Returns [`WfcError::Contradiction`] if every attempt failed.
+    ///
+    /// Side Effects:
+    /// - Advances `rng`.
+    ///
+    /// Complexity:
+    /// - Time: grows with (width * height)^2 * patterns for each attempt.
     pub fn generate_with(
         &self,
         width: usize,
@@ -546,6 +851,8 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
     ) -> Result<Vec<Vec<T>>, WfcError> {
         let count = self.patterns.len();
         let n = self.n;
+        // A wrapping map has one pattern per cell, and each cell shows its pattern's
+        // top-left tile.
         if opts.periodic || width == 0 || height == 0 {
             return generate_grid(
                 &self.rules,
@@ -558,8 +865,9 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
             );
         }
 
-        // Solve a grid of pattern positions; each output tile is read from the
-        // pattern that covers it. Pattern grid is (w - n + 1) x (h - n + 1).
+        // Without wrapping, patterns can't hang over the edge, so there are fewer of
+        // them than cells: (width - n + 1) x (height - n + 1). The last columns and
+        // rows are read from the inside of the last patterns.
         let pw = width.saturating_sub(n - 1).max(1);
         let ph = height.saturating_sub(n - 1).max(1);
         let mut fixed = Vec::with_capacity(opts.fixed.len());
@@ -584,7 +892,7 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
                         let p = &self.patterns[ids[py * pw + px]];
                         let (ox, oy) = (x - px, y - py);
                         if ox >= n || oy >= n {
-                            // Output smaller than a pattern in this axis.
+                            // Not reached: ox and oy are always less than n.
                             row.push(self.tiles[p[0]].clone());
                         } else {
                             row.push(self.tiles[p[oy * n + ox]].clone());
@@ -598,7 +906,7 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
         Err(WfcError::Contradiction { attempts })
     }
 
-    /// Patterns whose tile at offset (ox, oy) is `t`.
+    /// Patterns that have tile t at offset (ox, oy), or `None` if there aren't any.
     fn patterns_with_corner(&self, t: &T, ox: usize, oy: usize, count: usize) -> Option<BitSet> {
         let ti = *self.index.get(t)?;
         if ox >= self.n || oy >= self.n {
@@ -618,7 +926,23 @@ impl<T: Clone + Eq + Hash> OverlappingModel<T> {
     }
 }
 
-/// Convenience: turns lines of text into a `char` grid for [`WfcModel::learn`].
+// ##################################
+// Helpers
+// ##################################
+
+/// Turn lines of text into a grid of characters, ready to learn from.
+///
+/// Parameters:
+/// - lines: the rows of the map, one character per tile.
+///
+/// Returns:
+/// - The grid as a list of rows, read as `grid[y][x]`.
+///
+/// Side Effects:
+/// - None.
+///
+/// Complexity:
+/// - Time: O(total characters).
 pub fn char_grid(lines: &[&str]) -> Vec<Vec<char>> {
     lines.iter().map(|l| l.chars().collect()).collect()
 }

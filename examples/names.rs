@@ -4,6 +4,8 @@
 
 use rusty_ml::{capitalize, NameGenerator, NameOptions, Rng};
 
+/// Example names to learn from. They are in lower case so that a letter counts as the
+/// same one wherever it appears.
 const TOWNS: &[&str] = &[
     "aldermoor",
     "ashbury",
@@ -37,9 +39,12 @@ const TOWNS: &[&str] = &[
     "yarrowby",
 ];
 
+/// Print 6 names at each of 3 temperatures. The seed comes from the command line, or
+/// is 1.
 fn main() {
     let seed = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1u64);
     let mut rng = Rng::new(seed);
+    // Each letter is predicted from the 3 before it.
     let generator = NameGenerator::train(TOWNS, 3);
 
     println!("Seed {seed}\n");
